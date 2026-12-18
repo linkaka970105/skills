@@ -30,6 +30,7 @@ LAST_FEED_PATH = SKILL_DIR / "last_feed.json"
 G_PER_COPY = 13.0
 BOWL_HARD_MAX = 80.0
 MAX_COPIES_PER_CALL = 2
+MAX_DIRECT_COPIES = 3
 FEED_COOLDOWN_S = 60
 
 
@@ -238,10 +239,11 @@ class FeederAPI:
         except Exception:
             return None
 
-    def feed(self, copies: int = 1, force: bool = False) -> dict:
-        """出粮。copies 只允许 1..2；前置体检 + 冷却，防止 agent 重复下发。"""
-        if not (1 <= copies <= MAX_COPIES_PER_CALL):
-            return {"ok": False, "error": f"REFUSED: copies 必须在 1..{MAX_COPIES_PER_CALL}"}
+    def feed(self, copies: int = 1, force: bool = False, *, direct: bool = False) -> dict:
+        """明确指定份数时按整单出粮；与普通加餐共用设备检查和防重复锁。"""
+        limit = MAX_DIRECT_COPIES if direct else MAX_COPIES_PER_CALL
+        if type(copies) is not int or not 1 <= copies <= limit:
+            return {"ok": False, "error": f"REFUSED: copies 必须在 1..{limit}"}
         if not self._acquire():
             return {"ok": False, "error": "BUSY: 另一个喂食任务正在执行"}
         try:
@@ -250,7 +252,7 @@ class FeederAPI:
             if bad:
                 return {"ok": False, "error": "; ".join(bad)}
             age = self._last_feed_age()
-            if age is not None and age < FEED_COOLDOWN_S and not force:
+            if age is not None and age < FEED_COOLDOWN_S and (direct or not force):
                 return {"ok": False, "error": f"COOLDOWN: {int(FEED_COOLDOWN_S - age)}s 内刚出过粮，先 weigh 确认"}
             data = self._data("POST", "/provider-feeder-v2/feed/log/item/manual",
                               {"copies": str(copies), "deviceId": self.device_id})
@@ -291,7 +293,7 @@ def _print(obj) -> None:
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="尾巴生活喂食器客户端",
-        epilog="direct-feed 1 --yes：手动实机出一份。--dry-run 仅预览参数，不连接设备。",
+        epilog="direct-feed N --yes：按指定份数手动出粮（1–3 份）。--dry-run 仅预览参数，不连接设备。",
         allow_abbrev=False)
     ap.add_argument("cmd", choices=["snapshot", "weigh", "state", "meals", "log", "feed",
                                     "direct-feed", "cancel", "restore", "diagnose", "keepalive",
@@ -306,17 +308,12 @@ def main(argv: list[str]) -> int:
     args = ap.parse_args(argv)
 
     feed_copies = None
-    if args.cmd == "direct-feed":
-        if args.arg != 1:
-            print("REFUSED: direct-feed 需要显式指定份数 1", file=sys.stderr)
-            return 2
-        feed_copies = 1
-    elif args.cmd == "feed":
-        feed_copies = args.arg if args.arg is not None else 1
-
-    if feed_copies is not None:
-        if not 1 <= feed_copies <= MAX_COPIES_PER_CALL:
-            print(f"REFUSED: copies 必须在 1..{MAX_COPIES_PER_CALL}", file=sys.stderr)
+    direct = args.cmd == "direct-feed"
+    if direct or args.cmd == "feed":
+        limit = MAX_DIRECT_COPIES if direct else MAX_COPIES_PER_CALL
+        feed_copies = args.arg if direct or args.arg is not None else 1
+        if feed_copies is None or not 1 <= feed_copies <= limit:
+            print(f"REFUSED: {args.cmd} 需要 1..{limit} 的整数份数", file=sys.stderr)
             return 2
         if args.dry_run:
             _print({"ok": True, "dry_run": True, "would": args.cmd, "copies": feed_copies,
@@ -367,8 +364,8 @@ def main(argv: list[str]) -> int:
             elif st.get("food") == 0:
                 code = "LOW_FOOD"
             _print({"code": code, "state": st, "bowl_g": api.weigh(), "blockers": api.blockers(1)})
-        elif args.cmd in ("feed", "direct-feed"):
-            out = api.feed(feed_copies)
+        elif feed_copies is not None:
+            out = api.feed(feed_copies, direct=direct)
             if out.get("ok"):
                 time.sleep(8)
                 try:
