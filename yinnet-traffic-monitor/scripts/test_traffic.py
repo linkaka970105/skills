@@ -11,7 +11,7 @@ import unittest
 import warnings
 from datetime import date, datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import traffic
 
@@ -284,6 +284,104 @@ class TrafficTests(unittest.TestCase):
             self.cli("--json", ok=False)
         self.https.assert_not_called()
 
+    def enable_resident(self):
+        self.replace(sys, "platform", "darwin")
+        self.folder.mkdir(mode=0o700, parents=True)
+        self.env.update(self.auth, YINNET_USE_BROWSER="1")
+        self.login = self.replace(traffic, "login")
+        self.socket = self.replace(traffic.socket, "socket")
+        self.client = self.socket.return_value.__enter__.return_value
+        self.endpoint = Mock(st_mode=stat.S_IFSOCK | 0o600, st_uid=os.getuid(), st_nlink=1)
+        real_stat = os.stat
+
+        def fixture(name, *args, **kwargs):
+            if name == "resident.sock":
+                self.assertIn("dir_fd", kwargs)
+                self.assertFalse(kwargs["follow_symlinks"])
+                return self.endpoint
+            return real_stat(name, *args, **kwargs)
+
+        self.replace(os, "stat", side_effect=fixture)
+        self.addCleanup(self.login.assert_not_called)
+        self.addCleanup(self.https.assert_not_called)
+        self.addCleanup(self.node.assert_not_called)
+
+    def test_resident_mode_precedence_and_timeout(self):
+        self.assertFalse(traffic.settings()["use_resident"])
+        self.enable_resident()
+        config = self.folder / "config.json"
+        config.write_text(json.dumps(dict(YINNET_RESIDENT=1, YINNET_RESIDENT_TIMEOUT=12,
+                                          YINNET_SERVICE_ID=int(self.sid))))
+        self.env["YINNET_RESIDENT"] = "0"
+        self.assertFalse(traffic.settings()["use_resident"])
+        del self.env["YINNET_RESIDENT"]
+        del self.env["YINNET_SERVICE_ID"]
+        self.client.recv.side_effect = [b'{"bwlimit":2048,', b'"bwusage":512}\n']
+        result = json.loads(self.cli("--json"))
+        self.assertEqual((result["total_gb"], result["percent"]), (2, 25))
+        self.socket.assert_called_once_with(traffic.socket.AF_UNIX, traffic.socket.SOCK_STREAM)
+        self.client.connect.assert_called_once_with(str(self.folder / "resident.sock"))
+        self.client.sendall.assert_called_once_with(f"query {self.sid}\n".encode())
+        self.assertEqual(self.client.settimeout.call_args_list[0].args, (12,))
+        self.assertTrue(all(0 < c.args[0] <= 12 for c in self.client.settimeout.call_args_list))
+        self.socket.reset_mock()
+        for timeout in ("0", "-1", "1.5", "61", "5\n", "NaN"):
+            self.env.update(YINNET_RESIDENT="1", YINNET_RESIDENT_TIMEOUT=timeout)
+            self.cli(ok=False)
+        self.cli("--stdin", raw=payload(SAMPLE))
+        self.socket.assert_not_called()
+
+    def test_resident_offline_and_login_guidance(self):
+        self.enable_resident()
+        self.env["YINNET_RESIDENT"] = "1"
+        self.client.connect.side_effect = FileNotFoundError(self.cookie)
+        offline = self.cli("--json", ok=False)
+        self.assertIn("常驻服务", offline)
+        self.client.sendall.assert_not_called()
+        self.client.connect.side_effect = None
+        self.client.recv.return_value = b'{"error":"LOGIN"}\n'
+        login = self.cli(ok=False)
+        self.assertIn("手动登录", login)
+        self.assertIn("login", login)
+        self.client.sendall.assert_called_once()
+        for error in (offline, login):
+            self.assertIn("请勿退出专用 Chrome", error)
+            self.assertNotIn(self.url, error)
+            self.assertNotIn("COOKIE", error)
+
+    def test_resident_rejects_unsafe_endpoint(self):
+        self.enable_resident()
+        self.env["YINNET_RESIDENT"] = "1"
+        for key, value in [("st_uid", os.getuid() + 1), ("st_nlink", 2),
+                           ("st_mode", stat.S_IFSOCK | 0o660), ("st_mode", stat.S_IFREG | 0o600),
+                           ("st_mode", stat.S_IFLNK | 0o600)]:
+            with patch.object(self.endpoint, key, value):
+                self.cli(ok=False)
+        with patch.object(sys, "platform", "linux"):
+            self.cli(ok=False)
+        self.folder.chmod(0o755)
+        self.cli(ok=False)
+        self.folder.chmod(0o700)
+        moved = self.folder.rename(self.folder.with_name("moved"))
+        self.folder.symlink_to(moved, target_is_directory=True)
+        self.cli(ok=False)
+        self.socket.assert_not_called()
+
+    def test_resident_failures_are_bounded_and_private(self):
+        self.enable_resident()
+        self.env["YINNET_RESIDENT"] = "1"
+        for raw in [b"", b"x" * 257, b"{}\n{}\n", b'{"bwusage":1, "bwlimit":2}\nextra',
+                    b'{"status":"LOGIN"}\n', b'{"bwusage":1, "bwlimit":0}\n',
+                    b'{"bwusage":true, "bwlimit":2}\n', b'{"bwusage":"1", "bwlimit":2}\n',
+                    b'{"bwusage":NaN, "bwlimit":2}\n', b'{"bwusage":-1, "bwlimit":2}\n',
+                    (json.dumps(dict(SAMPLE, extra=self.cookie)) + "\n").encode(),
+                    (json.dumps({"error": self.agent}) + "\n").encode(), TimeoutError(self.agent)]:
+            self.socket.reset_mock()
+            self.client.recv.side_effect = [raw]
+            self.cli("--json", ok=False)
+            self.client.sendall.assert_called_once()
+            self.client.recv.assert_called_once_with(257)
+
     def test_fail_once_without_disclosing_response_or_exception(self):
         self.env.update(self.auth)
         for status, body in [(302, ""), (403, ""), (500, ""), (200, "<html>登录</html>"),
@@ -389,6 +487,13 @@ class TrafficTests(unittest.TestCase):
 
 
 class BrowserHelperTests(unittest.TestCase):
+    def test_resident_helper(self):
+        result = subprocess.run(["node", "test_resident.cjs"], cwd=Path(__file__).parent,
+                                env={"PATH": os.environ["PATH"]}, stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertEqual(result.stdout + result.stderr, b"")
+
     def test_isolated_helper(self):
         # Only built-ins run in Node. The helper sees a mock filesystem and mock Chrome.
         script = r"""
@@ -401,7 +506,7 @@ const url = product + '&ac=traffictotal&request_time=1700000000000';
 const good = {status: 'success', data: {bwlimit: '2048', bwusage: 512, other: 'private'}};
 
 async function run(opts = {}) {
-  const seen = {launch: 0, close: 0, fetch: 0, abort: 0, read: 0, writes: []};
+  const seen = {launch: 0, close: 0, closedPages: 0, fetch: 0, abort: 0, read: 0, writes: []};
   const process = {platform: opts.platform || 'darwin', getuid: () => 42,
                    env: {YINNET_SERVICE_ID: opts.id ?? '007', YINNET_RESULT_FD: '9'}};
   const fs = {
@@ -417,15 +522,17 @@ async function run(opts = {}) {
   const frame = {};
   let handler;
   const page = {
+    route: async (pattern, fn) => { seen.pattern = pattern; handler = fn; },
+    close: async () => { seen.closedPages++; },
     mainFrame: () => frame,
     async goto(target) {
       seen.goto = target;
       const request = {method: () => 'GET', url: () => target, frame: () => frame,
                        isNavigationRequest: () => true, redirectedFrom: () => null};
-      const quota = {url: () => url, isNavigationRequest: () => false};
+      const quota = {url: () => url, isNavigationRequest: () => false, resourceType: () => 'fetch'};
       for (const changes of [{method: () => 'POST'}, {url: () => url + '&x=1'},
                              {frame: () => ({})}, {redirectedFrom: () => request}, {}, {},
-                             {...quota,method: () => 'POST'}, quota, quota]) {
+                             {...quota,method: () => 'POST'}, {...quota,resourceType: () => 'script'}, quota, quota]) {
         await handler({request: () => ({...request, ...changes}),
           abort: async () => { seen.abort++; },
           fulfill: async () => { seen.local = true; },
@@ -447,7 +554,6 @@ async function run(opts = {}) {
     seen.profile = p;
     seen.launchOptions = options;
     return {
-      route: async (pattern, fn) => { seen.pattern = pattern; handler = fn; },
       newPage: async () => { if (opts.pageError) throw Error(); return page; },
       close: async () => { seen.close++; },
     };
@@ -455,7 +561,8 @@ async function run(opts = {}) {
   const modules = {'node:fs': fs, 'node:path': require('node:path').posix,
                    'node:os': {userInfo: () => ({homedir: home})},
                    [root + '/runtime/node_modules/playwright-core']: {chromium}};
-  await vm.runInNewContext(source, {process, Buffer, require: key => modules[key],
+  const module = {};
+  await vm.runInNewContext(source, {process, Buffer, module, require: Object.assign(key => modules[key], {main: module}),
                                    fetch, location: {href:product+'&tpl=index'}, AbortSignal: {timeout:x=>x},
                                    Date: {now: () => opts.now ?? 1700000000000}});
   return JSON.parse(JSON.stringify({...seen, code: process.exitCode}));
@@ -463,7 +570,7 @@ async function run(opts = {}) {
 
 (async () => {
   const s = await run();
-  assert.deepEqual([s.code, s.launch, s.close, s.fetch, s.abort, s.read], [0, 1, 1, 1, 7, 1]);
+  assert.deepEqual([s.code, s.launch, s.close, s.closedPages, s.fetch, s.abort, s.read], [0, 1, 1, 1, 1, 8, 1]);
   assert.equal(s.profile, profile);
   assert.equal(s.pattern, '**/*');
   assert.equal(s.allowed, true);
@@ -492,7 +599,7 @@ async function run(opts = {}) {
                       {raw: '<html>login</html>'}, {raw: JSON.stringify({...good, status: true})},
                       ...[null, true, -1, '', 'private', '1e9', {}].map(v => ({raw: withPercent(v)}))]) {
     const r = await run(opts);
-    assert.deepEqual([r.code, r.close, r.fetch, r.abort, r.writes], [21, 1, 1, 7, []]);
+    assert.deepEqual([r.code, r.close, r.closedPages, r.fetch, r.abort, r.writes], [21, 1, 1, 1, 8, []]);
     assert.equal(r.read, opts.raw ? 1 : 0);
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });

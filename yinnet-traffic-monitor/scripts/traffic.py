@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import ssl
 import stat
 import subprocess
@@ -35,8 +36,19 @@ BROWSER_ERRORS = {
     21: (f"登录已失效、需要验证或接口异常，未重试。请在使用 {PROFILE} 的专用 Chrome "
          "中登录 YINNET 并完成验证，然后只关闭该专用实例，保留日常浏览器。"),
 }
+RESIDENT_FAILURE = ("本机常驻服务不可用或响应异常，未重试。请检查 macOS 上的常驻服务是否已启动、"
+                    "目录权限 0700 和套接字权限 0600。请勿退出专用 Chrome。")
+RESIDENT_ERRORS = {
+    "LOGIN": ("登录已失效、需要验证或接口异常，未重试。请向本机常驻服务发送 login 命令，"
+              "在专用 Chrome 中手动登录并完成验证。请勿退出专用 Chrome。"),
+    "CONFIG": ("请检查本机 config.json 中的 YINNET_SERVICE_ID，确保与查询的服务 ID 一致。"
+               "请勿退出专用 Chrome。"),
+    "BUSY": "本机常驻服务繁忙，未重试。请勿退出专用 Chrome。",
+}
 HELP = """用法：python3 scripts/traffic.py [--stdin] [--json] 或 --configure
 默认查询 YINNET 流量。服务 ID 取自 YINNET_SERVICE_ID 或 ~/.config/yinnet/config.json。
+macOS 可在环境或同一配置文件中设 YINNET_RESIDENT=1（默认 0）仅使用本机常驻服务，忽略凭据。
+常驻查询超时 YINNET_RESIDENT_TIMEOUT 为 1–60 秒的整数（默认 30）。
 macOS 可在环境或同一配置文件中设 YINNET_USE_BROWSER=1（默认 0）使用专用 Chrome。
 浏览器模式下，显式设置 YINNET_COOKIE 或 YINNET_USER_AGENT时优先使用环境凭据。
   --stdin      从管道读取流量 JSON，不读取凭据、不联网
@@ -201,6 +213,8 @@ def settings():
         raise ValueError
     return dict(service_id=sid, service_name=label("YINNET_SERVICE_NAME"),
                 hostname=label("YINNET_HOSTNAME"), reset_day=day,
+                use_resident=str(option("YINNET_RESIDENT", 0)) == "1",
+                resident_timeout=option("YINNET_RESIDENT_TIMEOUT", 30),
                 use_browser=str(option("YINNET_USE_BROWSER", 0)) == "1",
                 warn_percent=threshold(option("YINNET_WARN_PERCENT", 85)),
                 warn_gb=threshold(option("YINNET_WARN_REMAINING_GB", 150)))
@@ -249,12 +263,56 @@ def browser_usage(sid):
         raw = stream.read(257)
     if len(raw) > 256:
         raise ValueError
-    data = json_object(raw)
+    return checked_usage(json_object(raw))
+
+
+def checked_usage(data):
     if set(data) not in ({"bwlimit", "bwusage"}, {"bwlimit", "bwusage", "percent"}):
         raise ValueError
     for value in data.values():
         number(value)
+    if not data["bwlimit"]:
+        raise ValueError
     return data
+
+
+class ResidentError(Exception):
+    pass
+
+
+def resident_usage(sid, timeout):
+    if sys.platform != "darwin":
+        raise OSError
+    timeout = int(positive_digits(timeout))
+    command = ("query " + positive_digits(sid) + "\n").encode("ascii")
+    if timeout > 60 or len(command) > 128:
+        raise ValueError
+    root = Path.home() / ".config" / "yinnet"
+    with directory(secure=True) as folder:
+        info = os.stat("resident.sock", dir_fd=folder, follow_symlinks=False)
+        if (root.resolve(strict=True) != root or not stat.S_ISSOCK(info.st_mode)
+                or info.st_uid != os.getuid() or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != 0o600):
+            raise PermissionError
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            deadline = time.monotonic() + timeout
+            client.settimeout(timeout)
+            client.connect(str(root / "resident.sock"))
+            client.settimeout(deadline - time.monotonic())
+            client.sendall(command)
+            raw = b""
+            while b"\n" not in raw:
+                client.settimeout(deadline - time.monotonic())
+                chunk = client.recv(257 - len(raw))
+                if not chunk or len(raw) + len(chunk) > 256:
+                    raise ValueError
+                raw += chunk
+    if raw.count(b"\n") != 1 or not raw.endswith(b"\n"):
+        raise ValueError
+    data = json_object(raw.decode("ascii"))
+    if set(data) == {"error"} and data["error"] in RESIDENT_ERRORS:
+        raise ResidentError(data["error"])
+    return checked_usage(data)
 
 
 def next_reset(today, day):
@@ -329,6 +387,14 @@ def main(argv=None):
             if sys.stdin.isatty():
                 raise ValueError
             result = report(sys.stdin.read(), config, datetime.now(SHANGHAI))
+        elif config["use_resident"]:
+            error = RESIDENT_FAILURE
+            try:
+                data = resident_usage(sid, config["resident_timeout"])
+            except ResidentError as exc:
+                error = RESIDENT_ERRORS[exc.args[0]]
+                raise
+            result = usage_report(data, config, datetime.now(SHANGHAI))
         elif config["use_browser"] and not any(k in os.environ for k in (COOKIE, UA)):
             error = ("专用 Chrome 查询失败，未重试。请检查 macOS、Node、playwright-core "
                      f"及 {PROFILE}（须为当前用户所有的真实目录，权限 0700）。")

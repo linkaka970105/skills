@@ -27,41 +27,78 @@ function usage(text) {
   return result;
 }
 
+function productURL(id) {
+  return 'https://www.yin-net.com/clientarea.php?action=productdetails&id=' + id;
+}
+
 async function query(context, id) {
-  const product = 'https://www.yin-net.com/clientarea.php?action=productdetails&id=' + id;
+  const product = productURL(id);
   const millis = String(Date.now());
   if (!/^[0-9]{13}$/.test(millis)) throw new Error();
   const url = product + '&ac=traffictotal&request_time=' + millis;
   const referer = product + '&tpl=index';
   // Empty local document for a same-origin fetch: no dashboard scripts or network calls.
   // Only the live quota request passes through to Chrome's network stack.
-  let page, opened = false, used = false;
-  await context.route('**/*', async route => {
-    const r = route.request();
-    if (page && r.method() === 'GET' && !r.redirectedFrom() && r.frame() === page.mainFrame()) {
-      if (!opened && r.isNavigationRequest() && r.url() === referer) {
-        opened = true;
-        return route.fulfill({contentType: 'text/html', body: '<!doctype html><title>YINNET</title>'});
+  const page = await context.newPage();
+  try {
+    let opened = false, used = false;
+    await page.route('**/*', async route => {
+      const r = route.request();
+      if (r.method() === 'GET' && !r.redirectedFrom() && r.frame() === page.mainFrame()) {
+        if (!opened && r.isNavigationRequest() && r.url() === referer) {
+          opened = true;
+          return route.fulfill({contentType: 'text/html', body: '<!doctype html><title>YINNET</title>'});
+        }
+        if (opened && !used && !r.isNavigationRequest() && r.resourceType() === 'fetch' && r.url() === url) {
+          used = true;
+          return route.continue();
+        }
       }
-      if (opened && !used && !r.isNavigationRequest() && r.url() === url) {
-        used = true;
-        return route.continue();
-      }
-    }
-    return route.abort();
-  });
-  page = await context.newPage();
-  await page.goto(referer, {timeout: 8000});
-  const text = await page.evaluate(async ({url, accept}) => {
-    try {
-      const r = await fetch(url, {method: 'GET', credentials: 'same-origin', mode: 'same-origin',
-        redirect: 'error', referrer: location.href, headers: {Accept: accept},
-        signal: AbortSignal.timeout(15000)});
-      if (r.status === 200) return await r.text();
-    } catch { /* No retries or alternative credentials. */ }
-    return null;
-  }, {url, accept: ACCEPT});
-  try { return opened && used && text ? usage(text) : null; } catch { return null; }
+      return route.abort();
+    });
+    await page.goto(referer, {timeout: 8000});
+    const text = await page.evaluate(async ({url, accept}) => {
+      try {
+        const r = await fetch(url, {method: 'GET', credentials: 'same-origin', mode: 'same-origin',
+          redirect: 'error', referrer: location.href, headers: {Accept: accept},
+          signal: AbortSignal.timeout(15000)});
+        if (r.status === 200) return await r.text();
+      } catch { /* No retries or alternative credentials. */ }
+      return null;
+    }, {url, accept: ACCEPT});
+    try { return opened && used && text ? usage(text) : null; } catch { return null; }
+  } finally {
+    await page.close();
+  }
+}
+
+async function launch(home, resident = false) {
+  const root = path.join(home, '.config', 'yinnet');
+  const profile = path.join(root, 'chrome-profile');
+  const info = fs.lstatSync(profile);
+  if (!info.isDirectory() || info.uid !== process.getuid() ||
+      (info.mode & 0o7777) !== 0o700 || fs.realpathSync(profile) !== profile) throw new Error();
+  // lstat also sees Chrome's dangling lock symlink. Never remove a lock.
+  const locked = () => fs.lstatSync(path.join(profile, 'SingletonLock'), { throwIfNoEntry: false });
+  if (locked()) return null;
+
+  const { chromium } = require(path.join(root, 'runtime', 'node_modules', 'playwright-core'));
+  try {
+    // Playwright uses a debugging pipe by default. Keep Chrome's sandbox enabled.
+    return await chromium.launchPersistentContext(profile, {
+      channel: 'chrome', headless: false, chromiumSandbox: true, env: { HOME: home },
+      // Persistent Chromium starts on about:blank. Stay offline until an explicit command.
+      ...(resident ? {args: ['--disable-background-networking'], offline: true}
+                   : {args: ['--start-minimized']}),
+      // Keep the same macOS keychain settings as an interactive Chrome login.
+      ignoreDefaultArgs: ['--use-mock-keychain', '--password-store=basic'],
+      serviceWorkers: 'block', acceptDownloads: false,
+      timeout: 15000,
+    });
+  } catch (error) {
+    if (locked()) return null;
+    throw error;
+  }
 }
 
 async function main() {
@@ -70,31 +107,8 @@ async function main() {
   if (process.platform !== 'darwin' || !/^0*[1-9][0-9]*$/.test(id) ||
       !Number.isSafeInteger(fd) || fd < 3 || !fs.fstatSync(fd).isFIFO()) throw new Error();
 
-  const home = os.userInfo().homedir;
-  const root = path.join(home, '.config', 'yinnet');
-  const profile = path.join(root, 'chrome-profile');
-  const info = fs.lstatSync(profile);
-  if (!info.isDirectory() || info.uid !== process.getuid() ||
-      (info.mode & 0o7777) !== 0o700 || fs.realpathSync(profile) !== profile) throw new Error();
-  // lstat also sees Chrome's dangling lock symlink. Never remove a lock.
-  const locked = () => fs.lstatSync(path.join(profile, 'SingletonLock'), { throwIfNoEntry: false });
-  if (locked()) return BUSY;
-
-  const { chromium } = require(path.join(root, 'runtime', 'node_modules', 'playwright-core'));
-  let context;
-  try {
-    // Playwright uses a debugging pipe by default. Keep Chrome's sandbox enabled.
-    context = await chromium.launchPersistentContext(profile, {
-      channel: 'chrome', headless: false, args: ['--start-minimized'], chromiumSandbox: true, env: { HOME: home },
-      // Keep the same macOS keychain settings as an interactive Chrome login.
-      ignoreDefaultArgs: ['--use-mock-keychain', '--password-store=basic'],
-      serviceWorkers: 'block', acceptDownloads: false,
-      timeout: 15000,
-    });
-  } catch (error) {
-    if (locked()) return BUSY;
-    throw error;
-  }
+  const context = await launch(os.userInfo().homedir);
+  if (!context) return BUSY;
   let result;
   try {
     result = await query(context, id);
@@ -106,4 +120,7 @@ async function main() {
   return 0;
 }
 
-main().then(code => { process.exitCode = code; }, () => { process.exitCode = 1; });
+module.exports = { launch, productURL, query };
+if (require.main === module) {
+  main().then(code => { process.exitCode = code; }, () => { process.exitCode = 1; });
+}
