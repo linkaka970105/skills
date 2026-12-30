@@ -12,7 +12,7 @@ def main():
         script = base / 'scripts/traffic.py'
     try:
         result = subprocess.run([sys.executable, '-B', str(script)], capture_output=True,
-                                timeout=35, encoding='utf-8', errors='replace')
+                                timeout=70, encoding='utf-8', errors='replace')
         # Only the CLI's explicitly sanitized stdout is suitable for delivery.
         message = result.stdout.strip()
         if message:

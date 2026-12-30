@@ -42,7 +42,16 @@ export YINNET_USER_AGENT YINNET_COOKIE
 
 不索取聊天里的密钥，不读取或输出浏览器 Cookie，不展示配置文件、响应原文、请求头、抓包或堆栈。定时任务不一定继承交互式 shell 的环境变量，推荐私有文件。凭据与服务标识均不进公开包。
 
-## 已登录浏览器复用（与命令行二选一）
+## 专用 Chrome 自动查询（macOS，可选）
+
+用 `YINNET_USE_BROWSER=1` 或本机 `config.json` 的同名字段启用，默认关闭。若显式设置 Cookie 或 UA 环境变量，优先走成对环境凭据模式，不混合。`--stdin` 始终离线。在启用浏览器模式的机器上，日常查询和定时入口均直接走原命令，不要求用户再复制 Cookie。登录态由 Chrome 维护，不导出，不用个人默认配置，不改浏览器安全设置。不在无界面或用户未登录的 Mac 会话中承诺可用。
+
+- 需要 macOS 的 Google Chrome、`/usr/local/bin/node` 或 `/opt/homebrew/bin/node`，以及本地 `~/.config/yinnet/runtime` 中的 `playwright-core`。首次安装依赖可用 `npm install --prefix "$HOME/.config/yinnet/runtime" --ignore-scripts --no-audit --no-fund --save-exact playwright-core@1.66.1`。运行时不下载浏览器。
+- 只使用当前用户私有的 `~/.config/yinnet/chrome-profile`（0700）。首次登录或收到会话失效提示时，将 `$YINNET_SERVICE_ID` 设为已核对的服务 ID，执行 `open -na 'Google Chrome' --args --user-data-dir="$HOME/.config/yinnet/chrome-profile" --no-first-run --no-default-browser-check --new-window "https://www.yin-net.com/clientarea.php?action=productdetails&id=$YINNET_SERVICE_ID"`。让本人在此窗口登录并完成人机验证，不代填密码或验证码。
+- 登录完成后正常退出**仅此专用实例**，确认配置文件锁已由 Chrome 自动释放，再查询一次。用户打开专用窗口时会占用该配置，提示关闭即可；不得删除锁、强制退出、操作日常 Chrome 或改用其他凭据重试。
+- 查询时 `scripts/browser.cjs` 使用该独立登录态，只传递流量数字给 Python。登录态过期或验证失败时本轮立即结束，不回传页面原文或登录信息。手动设置 `YINNET_USE_BROWSER=0` 可切回私有凭据方式。
+
+## 其他已登录浏览器复用（手动）
 
 仅在**已经登录**的 `https://www.yin-net.com/clientarea.php?action=productdetails&id=…` 同源详情页核对服务 ID，再执行下列页面函数。浏览器自动附带登录态和 UA，不读 `document.cookie`。只取有限数字，不回传原文。失败只提示用户在原详情页重新登录；如改用命令行，更新 `YINNET_COOKIE` 和匹配 UA。
 

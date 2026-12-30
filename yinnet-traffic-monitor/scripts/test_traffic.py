@@ -3,6 +3,7 @@ import json
 import os
 import secrets
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -40,6 +41,8 @@ class TrafficTests(unittest.TestCase):
         self.replace(os, "environ", self.env)
         self.https = self.replace(traffic.http.client, "HTTPSConnection")
         self.tls = self.replace(traffic.ssl, "create_default_context")
+        self.node = self.replace(subprocess, "run")
+        self.access = self.replace(os, "access", return_value=True)
         self.prompt = self.replace(traffic.getpass, "getpass")
         self.conn = self.https.return_value
         self.response = self.conn.getresponse.return_value
@@ -187,6 +190,100 @@ class TrafficTests(unittest.TestCase):
             "User-Agent": self.agent, "Cookie": self.cookie})
         self.conn.close.assert_called_once_with()
 
+    def test_browser_precedence(self):
+        self.assertFalse(traffic.settings()["use_browser"])
+        self.env["YINNET_USE_BROWSER"] = "1"
+        self.cli("--stdin", raw=payload(SAMPLE))
+        self.save()
+        self.node.assert_not_called()
+        self.https.assert_not_called()
+        config = self.folder / "config.json"
+        config.write_text('{"YINNET_USE_BROWSER":1}')
+        self.env["YINNET_USE_BROWSER"] = "0"
+        self.cli()
+        self.https.assert_called_once()
+        self.https.reset_mock()
+        del self.env["YINNET_USE_BROWSER"]
+        self.assertTrue(traffic.settings()["use_browser"])
+        for key in self.auth:
+            self.env[key] = ""
+            self.cli(ok=False)
+            del self.env[key]
+        self.https.assert_not_called()
+        self.env.update(self.auth)
+        self.cli()
+        self.https.assert_called_once()
+        self.assertEqual(self.conn.request.call_args.kwargs["headers"]["User-Agent"], self.agent)
+        self.env.update(YINNET_USER_AGENT=self.agent, USER_AGENT="")
+        self.cli()
+        self.assertEqual(self.https.call_count, 2)
+        self.node.assert_not_called()
+        self.access.assert_not_called()
+
+    def enable_browser(self):
+        self.replace(sys, "platform", "darwin")
+        self.env.update(YINNET_USE_BROWSER="1", NODE_OPTIONS=self.agent, DEBUG=self.cookie)
+        return self.replace(traffic, "login")
+
+    def test_private_browser_query(self):
+        login = self.enable_browser()
+        read = self.replace(traffic, "read_settings", return_value={})
+        self.access.side_effect = [False, True]
+
+        def reply(cmd, *, pass_fds, env, stdin, stdout, stderr, timeout, check):
+            self.assertEqual(cmd, ["/opt/homebrew/bin/node", str(Path(traffic.__file__).with_name("browser.cjs"))])
+            self.assertEqual((stdin, stdout, stderr), (subprocess.DEVNULL,) * 3)
+            self.assertTrue(check and timeout > 0)
+            writer, = pass_fds
+            self.assertEqual(env, {"YINNET_SERVICE_ID": self.sid, "YINNET_RESULT_FD": str(writer)})
+            os.write(writer, b'{"bwlimit":2048,"bwusage":512}')
+
+        self.node.side_effect = reply
+        result = json.loads(self.cli("--json", raw=self.cookie))
+        self.assertEqual((result["total_gb"], result["percent"]), (2, 25))
+        self.assertEqual([call.args for call in self.access.call_args_list],
+                         [("/usr/local/bin/node", os.X_OK), ("/opt/homebrew/bin/node", os.X_OK)])
+        read.assert_called_once_with("config.json")
+        login.assert_not_called()
+        self.node.assert_called_once()
+        self.https.assert_not_called()
+
+    def test_browser_failure_never_falls_back(self):
+        login = self.enable_browser()
+        for code, hint in [(20, "正在使用"), (21, "登录"), (1, "0700")]:
+            self.node.reset_mock()
+            self.node.side_effect = subprocess.CalledProcessError(code, self.cookie, stderr=self.agent)
+            error = self.cli("--json", ok=False)
+            self.assertIn(hint, error)
+            self.assertIn("~/.config/yinnet/chrome-profile", error)
+            if code in (20, 21):
+                self.assertIn("只关闭该专用实例", error)
+            self.assertNotIn("YINNET_COOKIE", error)
+            self.node.assert_called_once()
+        self.node.reset_mock()
+        self.node.side_effect = subprocess.TimeoutExpired(self.agent, 60)
+        self.cli(ok=False)
+        self.node.assert_called_once()
+        self.node.reset_mock()
+        self.access.return_value = False
+        self.cli(ok=False)
+        self.access.return_value = True
+        with patch.object(sys, "platform", "linux"):
+            self.cli(ok=False)
+        self.node.assert_not_called()
+        login.assert_not_called()
+        self.https.assert_not_called()
+
+    def test_browser_pipe_rejects_invalid_or_extra_data(self):
+        self.enable_browser()
+        for data in ({}, dict(SAMPLE, extra=self.cookie), dict(SAMPLE, bwusage="0"),
+                     dict(SAMPLE, bwlimit=0), dict(SAMPLE, percent=False),
+                     dict(SAMPLE, percent=-1), dict(SAMPLE, percent=float("inf"))):
+            self.node.side_effect = lambda *args, **kw: os.write(
+                kw["pass_fds"][0], json.dumps(data).encode())
+            self.cli("--json", ok=False)
+        self.https.assert_not_called()
+
     def test_fail_once_without_disclosing_response_or_exception(self):
         self.env.update(self.auth)
         for status, body in [(302, ""), (403, ""), (500, ""), (200, "<html>登录</html>"),
@@ -289,6 +386,122 @@ class TrafficTests(unittest.TestCase):
         moved = self.folder.rename(self.folder.with_name("moved"))
         self.folder.symlink_to(moved, target_is_directory=True)
         reject()
+
+
+class BrowserHelperTests(unittest.TestCase):
+    def test_isolated_helper(self):
+        # Only built-ins run in Node. The helper sees a mock filesystem and mock Chrome.
+        script = r"""
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const source = require('node:fs').readFileSync('browser.cjs', 'utf8');
+const home = '/mock', root = home + '/.config/yinnet', profile = root + '/chrome-profile';
+const product = 'https://www.yin-net.com/clientarea.php?action=productdetails&id=007';
+const url = product + '&ac=traffictotal&request_time=1700000000000';
+const good = {status: 'success', data: {bwlimit: '2048', bwusage: 512, other: 'private'}};
+
+async function run(opts = {}) {
+  const seen = {launch: 0, close: 0, fetch: 0, abort: 0, read: 0, writes: []};
+  const process = {platform: opts.platform || 'darwin', getuid: () => 42,
+                   env: {YINNET_SERVICE_ID: opts.id ?? '007', YINNET_RESULT_FD: '9'}};
+  const fs = {
+    fstatSync: fd => ({isFIFO: () => fd === 9}),
+    lstatSync(p) {
+      if (p === profile + '/SingletonLock') return opts.lock ? {isSymbolicLink: () => true} : undefined;
+      assert.equal(p, profile);
+      return {isDirectory: () => !opts.link, mode: opts.mode ?? 0o40700, uid: opts.uid ?? 42};
+    },
+    realpathSync: p => opts.alias || p,
+    writeSync: (fd, data) => seen.writes.push([fd, JSON.parse(data)]),
+  };
+  const frame = {};
+  let handler;
+  const page = {
+    mainFrame: () => frame,
+    async goto(target) {
+      seen.goto = target;
+      const request = {method: () => 'GET', url: () => target, frame: () => frame,
+                       isNavigationRequest: () => true, redirectedFrom: () => null};
+      const quota = {url: () => url, isNavigationRequest: () => false};
+      for (const changes of [{method: () => 'POST'}, {url: () => url + '&x=1'},
+                             {frame: () => ({})}, {redirectedFrom: () => request}, {}, {},
+                             {...quota,method: () => 'POST'}, quota, quota]) {
+        await handler({request: () => ({...request, ...changes}),
+          abort: async () => { seen.abort++; },
+          fulfill: async () => { seen.local = true; },
+          continue: async () => { seen.allowed = changes === quota; },
+        });
+      }
+    },
+    async evaluate(fn, arg) { return await fn(arg); },
+  };
+  const fetch = async (target, options) => {
+    assert.equal(target, url); seen.fetch++; seen.options = options;
+    if (opts.fail) throw Error('private');
+    return {status: opts.status ?? 200, text: async () => {
+      seen.read++; return opts.raw ?? JSON.stringify(good);
+    }};
+  };
+  const chromium = {async launchPersistentContext(p, options) {
+    seen.launch++;
+    seen.profile = p;
+    seen.launchOptions = options;
+    return {
+      route: async (pattern, fn) => { seen.pattern = pattern; handler = fn; },
+      newPage: async () => { if (opts.pageError) throw Error(); return page; },
+      close: async () => { seen.close++; },
+    };
+  }};
+  const modules = {'node:fs': fs, 'node:path': require('node:path').posix,
+                   'node:os': {userInfo: () => ({homedir: home})},
+                   [root + '/runtime/node_modules/playwright-core']: {chromium}};
+  await vm.runInNewContext(source, {process, Buffer, require: key => modules[key],
+                                   fetch, location: {href:product+'&tpl=index'}, AbortSignal: {timeout:x=>x},
+                                   Date: {now: () => opts.now ?? 1700000000000}});
+  return JSON.parse(JSON.stringify({...seen, code: process.exitCode}));
+}
+
+(async () => {
+  const s = await run();
+  assert.deepEqual([s.code, s.launch, s.close, s.fetch, s.abort, s.read], [0, 1, 1, 1, 7, 1]);
+  assert.equal(s.profile, profile);
+  assert.equal(s.pattern, '**/*');
+  assert.equal(s.allowed, true);
+  assert.deepEqual(s.launchOptions, {channel: 'chrome', headless: false, args: ['--start-minimized'], chromiumSandbox: true,
+    ignoreDefaultArgs: ['--use-mock-keychain', '--password-store=basic'],
+    env: {HOME: home}, serviceWorkers: 'block',
+    acceptDownloads: false, timeout: 15000});
+  assert.equal(s.goto, product + '&tpl=index');
+  assert.equal(s.local, true);
+  assert.deepEqual(s.options, {method:'GET',credentials:'same-origin',mode:'same-origin',redirect:'error',
+    referrer:product+'&tpl=index',headers:{Accept:'application/json, text/plain, */*'},signal:15000});
+  assert.deepEqual(s.writes, [[9, {bwlimit: 2048, bwusage: 512}]]);
+  const withPercent = percent => JSON.stringify({...good, data: {...good.data, percent}});
+  assert.deepEqual((await run({raw: withPercent('25.5')})).writes,
+                   [[9, {bwlimit: 2048, bwusage: 512, percent: 25.5}]]);
+  for (const opts of [{platform: 'linux'}, {id: '0'}, {id: '1&x'}, {id: '1\n'},
+                      {link: true}, {uid: 43}, {mode: 0o40750}, {alias: '/other'}, {lock: true}]) {
+    const r = await run(opts);
+    assert.deepEqual([r.code, r.launch, r.writes], [opts.lock ? 20 : 1, 0, []]);
+  }
+  for (const opts of [{now: 99}, {pageError: true}]) {
+    const r = await run(opts);
+    assert.deepEqual([r.code, r.close, r.fetch, r.writes], [1, 1, 0, []]);
+  }
+  for (const opts of [{status: 302}, {status: 403}, {status: 500}, {fail: true},
+                      {raw: '<html>login</html>'}, {raw: JSON.stringify({...good, status: true})},
+                      ...[null, true, -1, '', 'private', '1e9', {}].map(v => ({raw: withPercent(v)}))]) {
+    const r = await run(opts);
+    assert.deepEqual([r.code, r.close, r.fetch, r.abort, r.writes], [21, 1, 1, 7, []]);
+    assert.equal(r.read, opts.raw ? 1 : 0);
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-e", script], cwd=Path(__file__).parent,
+                                env={"PATH": os.environ["PATH"]}, stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertEqual(result.stdout + result.stderr, b"")
 
 
 if __name__ == "__main__":

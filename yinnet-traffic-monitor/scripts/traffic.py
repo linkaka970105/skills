@@ -15,6 +15,7 @@ import re
 import secrets
 import ssl
 import stat
+import subprocess
 import sys
 import time
 import warnings
@@ -27,8 +28,17 @@ COOKIE, UA = "YINNET_COOKIE", "YINNET_USER_AGENT"
 REQUIRED = {"WHMCSs3HoYIfY0yiV", "WHMCSlogin_auth_tk",
             "server_session_56f68899", "cf_clearance"}
 CREDS = "credentials.json"
+NODES = ("/usr/local/bin/node", "/opt/homebrew/bin/node")
+PROFILE = "~/.config/yinnet/chrome-profile"
+BROWSER_ERRORS = {
+    20: f"专用 Chrome 正在使用 {PROFILE}。请只关闭该专用实例，保留日常浏览器。",
+    21: (f"登录已失效、需要验证或接口异常，未重试。请在使用 {PROFILE} 的专用 Chrome "
+         "中登录 YINNET 并完成验证，然后只关闭该专用实例，保留日常浏览器。"),
+}
 HELP = """用法：python3 scripts/traffic.py [--stdin] [--json] 或 --configure
 默认查询 YINNET 流量。服务 ID 取自 YINNET_SERVICE_ID 或 ~/.config/yinnet/config.json。
+macOS 可在环境或同一配置文件中设 YINNET_USE_BROWSER=1（默认 0）使用专用 Chrome。
+浏览器模式下，显式设置 YINNET_COOKIE 或 YINNET_USER_AGENT时优先使用环境凭据。
   --stdin      从管道读取流量 JSON，不读取凭据、不联网
   --json       输出 JSON 报告
   --configure  在终端中安全保存同一浏览器的 User-Agent 和 Cookie，不联网"""
@@ -191,6 +201,7 @@ def settings():
         raise ValueError
     return dict(service_id=sid, service_name=label("YINNET_SERVICE_NAME"),
                 hostname=label("YINNET_HOSTNAME"), reset_day=day,
+                use_browser=str(option("YINNET_USE_BROWSER", 0)) == "1",
                 warn_percent=threshold(option("YINNET_WARN_PERCENT", 85)),
                 warn_gb=threshold(option("YINNET_WARN_REMAINING_GB", 150)))
 
@@ -220,6 +231,32 @@ def fetch(sid, auth):
         conn.close()
 
 
+def browser_usage(sid):
+    if sys.platform != "darwin":
+        raise OSError
+    node = next(path for path in NODES if os.access(path, os.X_OK))
+    helper = Path(__file__).with_name("browser.cjs")
+    # 仅通过独立管道接收三个数值。子进程不继承环境、终端或调试输出。
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb") as stream:
+        try:
+            subprocess.run(
+                [node, str(helper)], pass_fds=(writer,), timeout=60, check=True,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env={"YINNET_SERVICE_ID": positive_digits(sid), "YINNET_RESULT_FD": str(writer)})
+        finally:
+            os.close(writer)
+        raw = stream.read(257)
+    if len(raw) > 256:
+        raise ValueError
+    data = json_object(raw)
+    if set(data) not in ({"bwlimit", "bwusage"}, {"bwlimit", "bwusage", "percent"}):
+        raise ValueError
+    for value in data.values():
+        number(value)
+    return data
+
+
 def next_reset(today, day):
     year, month = today.year, today.month
     if today.day >= min(day, calendar.monthrange(year, month)[1]):
@@ -231,7 +268,10 @@ def report(raw, config, now):
     payload = json_object(raw)
     if payload.get("status") != "success" or not isinstance(payload.get("data"), dict):
         raise ValueError
-    data = payload["data"]
+    return usage_report(payload["data"], config, now)
+
+
+def usage_report(data, config, now):
     limit, used = threshold(data["bwlimit"]), threshold(data["bwusage"])
     if not limit:
         raise ValueError
@@ -288,13 +328,23 @@ def main(argv=None):
             error = "请通过管道输入有效的流量 JSON。" + guidance
             if sys.stdin.isatty():
                 raise ValueError
-            raw = sys.stdin.read()
+            result = report(sys.stdin.read(), config, datetime.now(SHANGHAI))
+        elif config["use_browser"] and not any(k in os.environ for k in (COOKIE, UA)):
+            error = ("专用 Chrome 查询失败，未重试。请检查 macOS、Node、playwright-core "
+                     f"及 {PROFILE}（须为当前用户所有的真实目录，权限 0700）。")
+            try:
+                data = browser_usage(sid)
+            except subprocess.CalledProcessError as exc:
+                error = BROWSER_ERRORS.get(exc.returncode, error)
+                if exc.returncode == 21:
+                    error += f" https://{HOST}{PRODUCT}{sid}"
+                raise
+            result = usage_report(data, config, datetime.now(SHANGHAI))
         else:
             error = "凭据缺失、无效或权限不安全。" + guidance
             auth = login()
             error = "会话可能过期、Cloudflare 需要验证或接口异常；未重试。" + guidance
-            raw = fetch(sid, auth)
-        result = report(raw, config, datetime.now(SHANGHAI))
+            result = report(fetch(sid, auth), config, datetime.now(SHANGHAI))
         print(json.dumps(result, ensure_ascii=False, allow_nan=False)
               if "--json" in args else summary(result))
         return 0
